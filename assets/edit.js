@@ -1,4 +1,18 @@
 (()=>{'use strict';const S=window.SiteD,{$,$$,esc,norm,api,toast,chars,DEFAULT_COLORS,cleanColor,cardImage,uuid}=S;
+// PC only: keep the mobile upload path and original image bytes unchanged.
+const desktopCardUpload=()=>matchMedia('(min-width:700px) and (any-pointer:fine)').matches;
+// Keep only one next-file payload in memory while a previous request is running.
+function prepareCardFile(read,file){
+ return Promise.resolve().then(()=>read(file)).then(data=>({ok:true,data}),error=>({ok:false,error}));
+}
+function readCardDataURL(file){
+ return new Promise((resolve,reject)=>{
+  const reader=new FileReader();
+  reader.onerror=()=>reject(Error('ファイルを読み込めません'));
+  reader.onload=()=>resolve(String(reader.result||''));
+  reader.readAsDataURL(file);
+ });
+}
 if(!String(window.FRECA_CONFIG?.gasUrl||'').trim()){
  document.getElementById('app').innerHTML='<main class="auth-screen"><div class="login-panel"><h1>サイトEの初期設定が必要です</h1><p class="note">専用GASの公開URLを設定すると、サイトEと同じ管理機能を使用できます。</p><p class="note"><a href="index.html">公開画面に戻る</a></p></div></main>';
  return;
@@ -448,7 +462,7 @@ function openCardForm(id=''){
  function paint(){
   const area=$('#upload-entries');
   area.innerHTML=rows.map((row,i)=>{
-   const img=row.image?'<img src="'+esc(row.image)+'" alt="画像プレビュー">':'<span>画像なし</span>';
+   const img=row.image?'<img src="'+esc(row.image)+'" alt="画像プレビュー"'+(desktopCardUpload()?' loading="lazy" decoding="async"':'')+'>':'<span>画像なし</span>';
    return '<div class="upload-entry" data-entry="'+esc(row.key)+'">'+
     '<div class="upload-thumb">'+img+'</div>'+
     '<div class="upload-fields">'+
@@ -535,21 +549,26 @@ function openCardForm(id=''){
     }
     successes=1;
    }else{
+    const desktop=desktopCardUpload(),inlineNames=desktop&&S.isMigrated();
+    let ahead=null;
     for(const [i,row] of valid.entries()){
      button.textContent='アップロード中 '+(i+1)+'/'+valid.length;
      try{
-      const dataUrl=await new Promise((resolve,reject)=>{
-       const reader=new FileReader();
-       reader.onerror=()=>reject(Error('ファイルを読み込めません'));
-       reader.onload=()=>resolve(String(reader.result||''));
-       reader.readAsDataURL(row.file);
+      const current=ahead||prepareCardFile(readCardDataURL,row.file);
+      ahead=desktop&&i+1<valid.length?prepareCardFile(readCardDataURL,valid[i+1].file):null;
+      const ready=await current;
+      if(!ready.ok)throw ready.error;
+      const result=await adminApi('upload',{
+       filename:row.file.name,mimeType:row.file.type||'image/png',data:ready.data,
+       ...(inlineNames?{chara:row.chara,code:row.code}:{})
       });
-      const added=await adminApi('upload',{
-       filename:row.file.name,mimeType:row.file.type||'image/png',data:dataUrl
-      });
+      const added=S.normalizeCard(result?.card??result);
+      if(!added?.id)throw Error('アップロード結果のフレカIDが取得できません');
       db.cards.unshift(added);
-      // The upload already exists remotely. Keep it in the list if update fails.
-      await adminApi('update',{id:added.id,chara:row.chara,code:row.code});
+      // Migrated GAS accepts names in the upload. Verify its returned card;
+      // retain the original update path if an older deployment ignored them.
+      if(!inlineNames||added.chara!==row.chara||added.code!==row.code)
+       await adminApi('update',{id:added.id,chara:row.chara,code:row.code});
       added.chara=row.chara;added.code=row.code;
       successes++;
      }catch(error){errorList.push((i+1)+'件目: '+error.message);}
